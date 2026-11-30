@@ -23,7 +23,9 @@ beforeEach(() => {
   StyleCollection.styles.clear();
   resetVariableRegistries();
   dimensions.set(Dimensions.get("window"));
-  Appearance.setColorScheme("unspecified");
+  Appearance.setColorScheme(
+    "unspecified" as Parameters<typeof Appearance.setColorScheme>[0],
+  );
   colorScheme.set(null);
 });
 
@@ -35,7 +37,7 @@ const debugDefault = Boolean(
 
 export function registerCSS(
   css: string,
-  options: CompilerOptions & { debug?: boolean } = {},
+  options: CompilerOptions & { debug?: boolean | undefined } = {},
 ) {
   const { debug = debugDefault } = options;
   const compiled = compileWithAutoDebug(css, options);
@@ -62,7 +64,7 @@ export function compileWithAutoDebug(
   {
     debug = debugDefault,
     ...options
-  }: CompilerOptions & { debug?: boolean | "verbose" } = {},
+  }: CompilerOptions & { debug?: boolean | "verbose" | undefined } = {},
 ) {
   const logger = debug
     ? (text: string) => {

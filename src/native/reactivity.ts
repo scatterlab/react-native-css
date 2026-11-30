@@ -1,6 +1,7 @@
 /* eslint-disable */
 import { createContext } from "react";
 import {
+  AccessibilityInfo,
   Appearance,
   Dimensions,
   type ColorSchemeName,
@@ -9,13 +10,15 @@ import {
 
 import type { StyleDescriptor } from "react-native-css/compiler";
 
+import type { ReducedMotionPreference } from "../runtime.types";
+
 export type Effect = {
   observers: Set<Observable<any, any>>;
   run(): void;
   /** Dependencies recorded by the last cleanupEffect() */
-  dependencies?: Observable<any, any>[];
+  dependencies?: Observable<any, any>[] | undefined;
   /** Dependency values recorded by the last cleanupEffect() */
-  snapshots?: [Observable<any, any>, unknown][];
+  snapshots?: [Observable<any, any>, unknown][] | undefined;
 };
 
 export type Observable<Value, Arg = Value> = {
@@ -28,9 +31,9 @@ export type Observable<Value, Arg = Value> = {
 type Read<Value, Arg> = (get: Getter, arg?: Arg) => Value;
 export type Getter = <Value>(observable: Observable<Value, any>) => Value;
 
-export const observableBatch: {
+export type ObservableBatch = {
   current?: Set<Effect>;
-} = {};
+};
 
 export function observable<Value, Arg = Value>(
   init: Value | Read<Value, Arg>,
@@ -156,6 +159,20 @@ export function hasChangedDependencies(effect: Effect): boolean {
   return false;
 }
 
+export function batch(update: () => void) {
+  const notified = new Set<Effect>();
+  observableBatch.current = notified;
+  update();
+
+  // Deleted before it runs, so an effect notified again during the drain is re-added and runs again
+  for (const effect of notified) {
+    notified.delete(effect);
+    effect.run();
+  }
+
+  observableBatch.current = undefined;
+}
+
 /** Family Helpers ************************************************************/
 
 export function family<Key, Result = Key, Args extends any = void>(
@@ -172,6 +189,9 @@ export function family<Key, Result = Key, Args extends any = void>(
     {
       delete(key: Key) {
         return map.delete(key);
+      },
+      deleteIf(key: Key, value: Result) {
+        return map.get(key) === value && map.delete(key);
       },
       size() {
         return map.size;
@@ -235,42 +255,15 @@ export function toVariableRecord(
   return record;
 }
 
-/** Pseudo Classes ************************************************************/
+/** Reduced Motion ************************************************************/
 
-export const hoverFamily = weakFamily(() => observable(false));
-export const activeFamily = weakFamily(() => observable<boolean>(false));
-export const focusFamily = weakFamily(() => observable<boolean>(false));
+function toReducedMotionPreference(
+  isReduceMotionEnabled: boolean,
+): ReducedMotionPreference {
+  return isReduceMotionEnabled ? "reduce" : "no-preference";
+}
 
-/** Dimensions ****************************************************************/
-
-export const dimensions = observable(Dimensions.get("window"));
-export const vw = observable<number>(
-  (read, value) => value ?? read(dimensions)?.width,
-);
-export const vh = observable<number>(
-  (read, value) => value ?? read(dimensions)?.height,
-);
-
-Dimensions.addEventListener("change", ({ window }) => {
-  observableBatch.current = new Set();
-  vw.set(window.width);
-  vh.set(window.height);
-
-  for (const effect of observableBatch.current) {
-    effect.run();
-  }
-
-  observableBatch.current = undefined;
-});
-
-/** Color Scheme **************************************************************/
-
-export const colorScheme = observable<ColorSchemeName | null | undefined>(
-  Appearance.getColorScheme(),
-);
-Appearance.addChangeListener((event) => colorScheme.set(event.colorScheme));
-
-/** Containers ****************************************************************/
+/******************************* Process globals ******************************/
 
 export type ContainerContextValue = Record<
   string,
@@ -279,25 +272,110 @@ export type ContainerContextValue = Record<
     props: Record<string, unknown> | null | undefined;
   }
 >;
-export const ContainerContext = createContext<ContainerContextValue>({});
 
-export const containerLayoutFamily = weakFamily(() => {
-  return observable<LayoutRectangle>({
-    x: 0,
-    y: 0,
-    width: 0,
-    height: 0,
-  });
-});
+// The exports map sends import and require to two builds, so one app can evaluate this module twice; one pinned object keeps a single copy of every observable, context and listener
+function createReactivityState() {
+  const observableBatch: ObservableBatch = {};
 
-export const containerWidthFamily = weakFamily((key) => {
-  return observable((read) => {
-    return read(containerLayoutFamily(key))?.width || 0;
-  });
-});
+  const dimensions = observable(Dimensions.get("window"));
+  const vw = observable<number>(
+    (read, value) => value ?? read(dimensions)?.width,
+  );
+  const vh = observable<number>(
+    (read, value) => value ?? read(dimensions)?.height,
+  );
 
-export const containerHeightFamily = weakFamily((key) => {
-  return observable((read) => {
-    return read(containerLayoutFamily(key))?.height || 0;
+  Dimensions.addEventListener("change", ({ window }) => {
+    batch(() => {
+      vw.set(window.width);
+      vh.set(window.height);
+    });
   });
-});
+
+  const colorScheme = observable<ColorSchemeName | null | undefined>(
+    Appearance.getColorScheme(),
+  );
+  Appearance.addChangeListener((event) => colorScheme.set(event.colorScheme));
+
+  // React Native reads the setting only through a callback, so the preference is unknown until AccessibilityInfo answers
+  const reducedMotion = observable<ReducedMotionPreference | undefined>(
+    undefined,
+  );
+
+  AccessibilityInfo.addEventListener(
+    "reduceMotionChanged",
+    (isReduceMotionEnabled: boolean) => {
+      reducedMotion.set(toReducedMotionPreference(isReduceMotionEnabled));
+    },
+  );
+
+  // React Native rejects where the platform has no accessibility module, and the user has stated no preference to it
+  void AccessibilityInfo.isReduceMotionEnabled()
+    .then(toReducedMotionPreference, () => "no-preference" as const)
+    .then((answer) => {
+      // A change event that arrived first is newer than the answer
+      if (reducedMotion.get() === undefined) {
+        reducedMotion.set(answer);
+      }
+    });
+
+  const containerLayoutFamily = weakFamily(() => {
+    return observable<LayoutRectangle>({
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 0,
+    });
+  });
+
+  return {
+    observableBatch,
+
+    hoverFamily: weakFamily(() => observable(false)),
+    activeFamily: weakFamily(() => observable<boolean>(false)),
+    focusFamily: weakFamily(() => observable<boolean>(false)),
+
+    dimensions,
+    vw,
+    vh,
+    colorScheme,
+    reducedMotion,
+
+    ContainerContext: createContext<ContainerContextValue>({}),
+    containerLayoutFamily,
+    containerWidthFamily: weakFamily((key: WeakKey) => {
+      return observable((read) => {
+        return read(containerLayoutFamily(key))?.width || 0;
+      });
+    }),
+    containerHeightFamily: weakFamily((key: WeakKey) => {
+      return observable((read) => {
+        return read(containerLayoutFamily(key))?.height || 0;
+      });
+    }),
+  };
+}
+
+declare global {
+  var __react_native_css_reactivity:
+    | ReturnType<typeof createReactivityState>
+    | undefined;
+}
+
+globalThis.__react_native_css_reactivity ??= createReactivityState();
+
+export const {
+  observableBatch,
+  hoverFamily,
+  activeFamily,
+  focusFamily,
+  dimensions,
+  vw,
+  vh,
+  colorScheme,
+  reducedMotion,
+  ContainerContext,
+  containerLayoutFamily,
+  containerWidthFamily,
+  containerHeightFamily,
+} = globalThis.__react_native_css_reactivity;

@@ -1170,6 +1170,12 @@ export function parseCustomDeclaration(
       builder.addDescriptor(property, parsedFontVariant);
     }
   } else if (
+    property.startsWith("--") &&
+    isSoleInitial(declaration.value.value)
+  ) {
+    // css-variables-1 §2.2: the guaranteed-invalid value, which still overrides an earlier declaration
+    builder.addDescriptor(property, [{}, "initial"]);
+  } else if (
     validProperties.has(property) ||
     property.startsWith("--") ||
     property.startsWith("-rn-")
@@ -1181,6 +1187,18 @@ export function parseCustomDeclaration(
   } else {
     builder.addWarning("property", declaration.value.name);
   }
+}
+
+function isSoleInitial(tokens: TokenOrValue[]) {
+  const value = tokens.filter(
+    (token) => token.type !== "token" || token.value.type !== "white-space",
+  );
+  return (
+    value.length === 1 &&
+    value[0]?.type === "token" &&
+    value[0].value.type === "ident" &&
+    value[0].value.value.toLowerCase() === "initial"
+  );
 }
 
 export function reduceParseUnparsed(
@@ -1310,7 +1328,8 @@ export function parseUnparsed(
       property,
       allowAuto,
     );
-    if (!args) return;
+    // `0` and `false` are values, not absences
+    if (args === undefined) return;
     if (Array.isArray(args) && args.length === 1) {
       return args[0];
     } else if (
@@ -1950,7 +1969,13 @@ export function parseColor(cssColor: CssColor, builder: StylesheetBuilder) {
   if (!hexColors || colorPrecision) {
     return color?.toString({ precision: colorPrecision ?? 3 });
   } else {
-    return color?.toString({ format: "hex" });
+    // Clip out-of-gamut channels, as React Native and every browser do, so a
+    // folded color matches the same color resolved at runtime. toString()
+    // alone would gamut map it with the CSS Color 4 algorithm instead.
+    return color
+      ?.to("srgb")
+      .toGamut({ method: "clip" })
+      .toString({ format: "hex" });
   }
 }
 
